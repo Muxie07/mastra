@@ -257,6 +257,33 @@ function toV1Task(
   };
 }
 
+/**
+ * Applies the A2A `historyLength` semantics to a task returned by `message/send` or `tasks/get`:
+ * `0` omits the history, `N > 0` keeps at most the `N` most recent messages, and `undefined`
+ * leaves it as is. Returns a copy, so the stored task keeps its full history.
+ */
+function applyHistoryLength<T extends Task>(task: T, historyLength: number | undefined): T {
+  if (historyLength === undefined || historyLength < 0 || !task.history) {
+    return task;
+  }
+  if (historyLength === 0) {
+    const { history: _history, ...rest } = task;
+    return rest as T;
+  }
+  return { ...task, history: task.history.slice(-historyLength) };
+}
+
+function applyHistoryLengthToResponse<T>(response: T, historyLength: number | undefined): T {
+  if (historyLength === undefined || !response || typeof response !== 'object' || !('result' in response)) {
+    return response;
+  }
+  const result = (response as { result?: unknown }).result as Task | undefined;
+  if (result?.kind !== 'task') {
+    return response;
+  }
+  return { ...response, result: applyHistoryLength(result, historyLength) };
+}
+
 function toV1Result(result: any, method: string) {
   if (method === 'message/send') {
     return result?.kind === 'message' ? { message: toV1Message(result) } : { task: toV1Task(result) };
@@ -1371,6 +1398,8 @@ export async function handleMessageSend({
   validateMessageSendParams(params);
 
   const { message, metadata } = params;
+  const historyLength = params.configuration?.historyLength;
+  const respondWithTask = (task: Task) => createSuccessResponse(requestId, applyHistoryLength(task, historyLength));
   let contextId = message.contextId;
   const taskId = message.taskId || crypto.randomUUID();
   const existingTask = taskStore.loadWithVersion({ agentId, taskId })?.task;
@@ -1388,12 +1417,12 @@ export async function handleMessageSend({
     allowCreate: !existingTask,
   });
   if (params.configuration?.blocking === false && existingTask?.status.state === 'working') {
-    return createSuccessResponse(requestId, existingTask);
+    return respondWithTask(existingTask);
   }
 
   if (existingTask?.status.state === 'working' && getSuspendedRunId(existingTask)) {
     const task = await waitForClaimedResume({ taskStore, agentId, taskId });
-    return createSuccessResponse(requestId, task);
+    return respondWithTask(task);
   }
 
   // A follow-up message for an interrupted task resumes the suspended agent
@@ -1404,7 +1433,7 @@ export async function handleMessageSend({
   const resume = await claimInterruptedTaskResume({ taskStore, agentId, taskId });
   if (wasInterrupted && !resume) {
     const task = await waitForClaimedResume({ taskStore, agentId, taskId });
-    return createSuccessResponse(requestId, task);
+    return respondWithTask(task);
   }
   const {
     pushNotificationStore: resolvedPushNotificationStore,
@@ -1468,10 +1497,10 @@ export async function handleMessageSend({
     void execution.catch(error => {
       logger?.error(`Unexpected background failure for A2A task ${currentData.id}`, error);
     });
-    return createSuccessResponse(requestId, currentData);
+    return respondWithTask(currentData);
   }
 
-  return execution;
+  return applyHistoryLengthToResponse(await execution, historyLength);
 }
 
 export async function handleTaskGet({
@@ -1479,11 +1508,13 @@ export async function handleTaskGet({
   taskStore,
   agentId,
   taskId,
+  historyLength,
 }: {
   requestId: number | string;
   taskStore: InMemoryTaskStore;
   agentId: string;
   taskId: string;
+  historyLength?: number;
 }) {
   const task = await taskStore.load({ agentId, taskId });
 
@@ -1491,7 +1522,7 @@ export async function handleTaskGet({
     throw MastraA2AError.taskNotFound(taskId);
   }
 
-  return createSuccessResponse(requestId, task);
+  return createSuccessResponse(requestId, applyHistoryLength(task, historyLength));
 }
 
 export async function handleTaskList({
@@ -2480,6 +2511,7 @@ export async function getAgentExecutionHandler({
           taskStore,
           agentId,
           taskId: requestedTaskId,
+          historyLength: (protocolParams as TaskQueryParams | undefined)?.historyLength,
         });
 
         return protocolVersion === '1.0' ? convertV1Response(result, method) : result;

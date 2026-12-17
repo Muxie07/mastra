@@ -1751,6 +1751,35 @@ describe('A2A Handler', () => {
         expect(logger.error).toHaveBeenCalledWith('Failed to deliver A2A push notification', expect.any(Error));
       });
     });
+
+    it('applies configuration.historyLength to the returned task without changing the stored task', async () => {
+      const agentId = 'test-agent';
+      const mockAgent = {
+        generate: vi.fn().mockResolvedValue({ text: 'Hello, user!' }),
+      } as unknown as Agent;
+      const send = (messageId: string, historyLength: number) =>
+        handleMessageSend({
+          requestId: 'test-request-id',
+          params: {
+            message: { messageId, kind: 'message', role: 'user', parts: [{ kind: 'text', text: 'Hi' }] },
+            configuration: { acceptedOutputModes: [], historyLength },
+          },
+          taskStore: mockTaskStore,
+          agent: mockAgent,
+          agentId,
+          requestContext: new RequestContext(),
+        });
+
+      const result = await send('history-zero', 0);
+      expect(result.result).toMatchObject({ kind: 'task', status: { state: 'completed' } });
+      expect(result.result).not.toHaveProperty('history');
+      const stored = await mockTaskStore.load({ agentId, taskId: (result.result as Task).id });
+      expect(stored?.history).toEqual([expect.objectContaining({ messageId: 'history-zero' })]);
+
+      expect((await send('history-one', 1)).result).toMatchObject({
+        history: [expect.objectContaining({ messageId: 'history-one' })],
+      });
+    });
   });
 
   describe('handleMessageStream', () => {
@@ -3156,6 +3185,36 @@ describe('A2A Handler', () => {
       });
     });
 
+    it('applies historyLength to the returned task without changing the stored task', async () => {
+      const agentId = 'test-agent';
+      const taskId = 'history-task-id';
+      const mockTaskStore = new InMemoryTaskStore();
+      const history = ['one', 'two', 'three'].map(text => ({
+        messageId: `message-${text}`,
+        kind: 'message' as const,
+        role: 'user' as const,
+        parts: [{ kind: 'text' as const, text }],
+      }));
+      const task: Task = {
+        id: taskId,
+        contextId: 'test-session-id',
+        status: { state: 'completed', timestamp: new Date('2025-05-08T11:47:38.458Z').toISOString() },
+        artifacts: [],
+        history,
+        kind: 'task',
+      };
+      await mockTaskStore.save({ agentId, data: task });
+
+      const get = (historyLength?: number) =>
+        handleTaskGet({ requestId: 'test-request-id', taskStore: mockTaskStore, agentId, taskId, historyLength });
+
+      expect((await get()).result.history).toEqual(history);
+      expect((await get(2)).result.history).toEqual(history.slice(-2));
+      expect((await get(10)).result.history).toEqual(history);
+      expect((await get(0)).result).not.toHaveProperty('history');
+      expect((await mockTaskStore.load({ agentId, taskId }))?.history).toEqual(history);
+    });
+
     it('should return an error when task cannot be found', async () => {
       const requestId = 'test-request-id';
       const nonExistentTaskId = 'non-existent-task-id';
@@ -3453,6 +3512,46 @@ describe('A2A Handler', () => {
         jsonrpc: '2.0',
         result: [],
       });
+    });
+
+    it('applies historyLength to v1 SendMessage and GetTask responses', async () => {
+      const mockAgent = mockMastra.getAgentById('test-agent');
+      // @ts-expect-error - mockResolvedValue is not available on the Agent class
+      mockAgent.generate.mockResolvedValue({ text: 'Hello, user!' });
+
+      const sendResult = await getAgentExecutionHandler({
+        requestId: 'send',
+        mastra: mockMastra,
+        agentId: 'test-agent',
+        requestContext: new RequestContext(),
+        method: 'message/send',
+        params: {
+          message: { messageId: 'm-1', role: 'ROLE_USER', parts: [{ text: 'hi' }] },
+          configuration: { historyLength: 0 },
+        } as any,
+        taskStore: mockTaskStore,
+        protocolVersion: '1.0',
+      });
+      const sentTask = (sendResult as any).result.task;
+      expect(sentTask.status.state).toBe('TASK_STATE_COMPLETED');
+      expect(sentTask.history).toBeUndefined();
+
+      const getTask = async (historyLength: number) =>
+        (
+          (await getAgentExecutionHandler({
+            requestId: 'get',
+            mastra: mockMastra,
+            agentId: 'test-agent',
+            requestContext: new RequestContext(),
+            method: 'tasks/get',
+            params: { id: sentTask.id, historyLength } as any,
+            taskStore: mockTaskStore,
+            protocolVersion: '1.0',
+          })) as any
+        ).result;
+
+      expect((await getTask(0)).history).toBeUndefined();
+      expect((await getTask(1)).history).toEqual([expect.objectContaining({ messageId: 'm-1', role: 'ROLE_USER' })]);
     });
 
     it('translates native v1 push notification configs and paginates list responses', async () => {
